@@ -1,3 +1,8 @@
+---
+name: memory-analysis
+description: "Memory image forensics with Volatility 3 and Memory Baseliner: processes, network, injection, artifact extraction, baseline diffing. Use for any memory image analysis."
+---
+
 # Skill: Memory Forensics (Volatility 3 / Memory Baseliner)
 
 ## Overview
@@ -376,3 +381,163 @@ sudo /opt/volatility3-2.20.0/vol.py -f <image.img> windows.psscan
 - `windows.netscan` may show connections from before image capture time — correlate with disk timeline
 - `windows.svcscan` surfaces services configured but not yet loaded, and deleted services still in memory
 - Volatility 3 plugins are `windows.X` format (not `windows.X.X` as in Vol2)
+
+---
+
+## Linux Memory Forensics
+
+### Symbol Requirements
+
+Linux symbols cannot be auto-downloaded the way Windows PDB files are. A per-kernel
+ISF file must be present before any `linux.*` plugin will run. This is the most
+common cause of failure when starting Linux memory analysis.
+
+```bash
+# Check for pre-built ISF files
+ls /opt/volatility3-*/volatility3/symbols/linux/
+
+# Confirm linux.info loads (this is your symbol test)
+python3 /opt/volatility3-2.20.0/vol.py -f <image.lime> linux.info
+
+# Determine the exact kernel version from the image (needed for all options below)
+strings <image.lime> | grep "Linux version" | head -3
+
+# Option 1: pre-built ISF from a community-maintained repo — check this first;
+# skip generation entirely if the target kernel is already covered. Covers
+# common Ubuntu/Debian/KaliLinux/AlmaLinux/RockyLinux kernels.
+# https://github.com/Abyss-W4tcher/volatility3-symbols
+
+# Find the exact filename for your kernel via the banners index:
+wget https://raw.githubusercontent.com/Abyss-W4tcher/volatility3-symbols/master/banners/banners_plain.json
+grep "<kernel-version-string-from-linux.info-output>" banners_plain.json
+
+# Download the matching ISF directly into the symbols directory (path follows
+# <Distro>/<arch>/<base-kernel>/<ABI>/[<flavour>]/<file>.json.xz — read off
+# the banners index above):
+wget https://github.com/Abyss-W4tcher/volatility3-symbols/raw/master/<path-to-file> \
+  -P /opt/volatility3-*/volatility3/symbols/linux/
+
+# Alternative: skip the download and point vol.py at the repo directly with
+# --remote-isf-url <raw-github-url-to-the-.json.xz>
+
+# Option 2: btf2json — kernels ≥5.2, no debug package needed (preferred over dwarf2json)
+# Requires uncompressed vmlinux (ELF); most distros ship only compressed vmlinuz.
+
+# Check which is available on the mounted image:
+ls /mnt/linux_mount/boot/vmlinux-<version>  2>/dev/null && echo "uncompressed present" || \
+  echo "only vmlinuz — must extract"
+
+# If only vmlinuz: decompress with extract-vmlinux (a shell script, not arch-specific)
+sudo apt install linux-headers-generic   # provides extract-vmlinux in any version
+/usr/src/linux-headers-$(uname -r)/scripts/extract-vmlinux \
+  /mnt/linux_mount/boot/vmlinuz-<version> > /tmp/vmlinux-<version>
+file /tmp/vmlinux-<version>   # confirm: should say "ELF 64-bit LSB executable"
+
+# Generate the ISF:
+btf2json --btf /tmp/vmlinux-<version> \
+         --map /mnt/linux_mount/boot/System.map-<version> \
+  > /opt/volatility3-*/volatility3/symbols/linux/<distro>-<kernel>.json
+xz /opt/volatility3-*/volatility3/symbols/linux/<distro>-<kernel>.json
+
+# Option 3: dwarf2json — fallback for kernels <5.2 or when BTF is absent
+sudo apt install linux-image-<exact-kernel-version>-dbg
+dwarf2json linux \
+  --elf /usr/lib/debug/boot/vmlinux-<exact-kernel-version> \
+  > /opt/volatility3-*/volatility3/symbols/linux/<distro>-<kernel>.json
+xz /opt/volatility3-*/volatility3/symbols/linux/<distro>-<kernel>.json
+```
+
+### Linux Plugin Reference
+
+```bash
+alias vol="python3 /opt/volatility3-2.20.0/vol.py"
+
+# Always run linux.info first — confirms symbols loaded correctly
+vol -f <image.lime> linux.info
+```
+
+| Plugin | Purpose | Windows analogue |
+|--------|---------|-----------------|
+| `linux.pslist` | Process list via task_struct linked list | `windows.pslist` |
+| `linux.psscan` | Pool scan for hidden processes | `windows.psscan` |
+| `linux.pstree` | Parent-child process tree | `windows.pstree` |
+| `linux.psaux` | Process list with full argv | `windows.cmdline` |
+| `linux.envars` | Environment variables per process | `windows.envars` |
+| `linux.bash` | Bash history recovered from memory | (no Windows equivalent) |
+| `linux.lsmod` | Loaded kernel modules (via kobjects) | `windows.modules` |
+| `linux.check_modules` | **Detect hidden LKMs** | `windows.modscan` diff |
+| `linux.check_syscall` | **Detect syscall table hooks** | (no Windows equivalent) |
+| `linux.check_creds` | **Detect uid-0 sharing (privesc)** | (no Windows equivalent) |
+| `linux.tty_check` | Detect TTY hook (keylogger) | (no Windows equivalent) |
+| `linux.netfilter` | Netfilter / iptables hook enumeration | (no Windows equivalent) |
+| `linux.netstat` | Network connections | `windows.netstat` |
+| `linux.lsof` | Open file descriptors per process | `windows.handles` (File) |
+| `linux.elfs` | ELF files mapped in process memory | `windows.dlllist` |
+| `linux.malfind` | Injected / anomalous memory regions | `windows.malfind` |
+| `linux.procmaps` | Process memory maps (/proc/PID/maps) | `windows.vadinfo` |
+| `linux.mountinfo` | Mount points per namespace | — |
+| `linux.pid_namespace` | PID namespaces (container detection) | — |
+| `linux.kmsg` | Kernel message buffer | — |
+
+### Standard Opening Set
+
+```bash
+mkdir -p ./exports/malfind ./exports/memdump
+
+# Process enumeration — run both, compare
+vol -f <image.lime> linux.pslist > ./exports/pslist.txt
+vol -f <image.lime> linux.psscan > ./exports/psscan.txt
+vol -f <image.lime> linux.psaux  > ./exports/psaux.txt
+
+# Network connections
+vol -f <image.lime> linux.netstat > ./exports/netstat.txt
+
+# Rootkit checks — run on every Linux case
+vol -f <image.lime> linux.check_syscall > ./exports/check_syscall.txt
+vol -f <image.lime> linux.check_modules > ./exports/check_modules.txt
+vol -f <image.lime> linux.check_creds   > ./exports/check_creds.txt
+vol -f <image.lime> linux.tty_check     > ./exports/tty_check.txt
+vol -f <image.lime> linux.netfilter     > ./exports/netfilter.txt
+
+# Bash history from memory (survives even if .bash_history was deleted)
+vol -f <image.lime> linux.bash > ./exports/bash_history_memory.txt
+
+# Kernel modules — compare lsmod vs check_modules for hidden LKMs
+vol -f <image.lime> linux.lsmod > ./exports/lsmod.txt
+# Any module in check_modules output NOT in lsmod = hidden LKM rootkit
+
+# Code injection — dump suspicious regions for triage
+vol -f <image.lime> linux.malfind --dump --output-dir ./exports/malfind/
+
+# Process memory dump for a specific suspicious PID
+# (dumps each mapped region as a separate file — use after malfind or pslist identifies a target)
+vol -f <image.lime> linux.proc_maps --pid <PID> --dump \
+  --output-dir ./exports/memdump/
+```
+
+### Linux Six-Step Analysis Methodology
+
+1. **Enumerate processes** — `linux.pslist` + `linux.psscan`; discrepancies = hidden process
+2. **Review process arguments** — `linux.psaux`; look for reverse shells, encoded payloads,
+   shells spawned from web servers (nginx/apache parent = webshell execution)
+3. **Check network connections** — `linux.netstat`; extract unique external IPs
+4. **Rootkit indicators** — `linux.check_syscall` (hook rootkits), `linux.check_modules`
+   (hidden LKMs), `linux.check_creds` (uid-0 sharing = privesc), `linux.tty_check`
+   (keylogger), `linux.netfilter` (firewall manipulation)
+5. **Bash history from memory** — `linux.bash`; often the best execution evidence
+   when auditd was not running and .bash_history was cleared
+6. **Injected code** — `linux.malfind`; dump and triage hits
+
+### Linux Process Anomaly Indicators
+
+| Anomaly | What to Look For |
+|---------|-----------------|
+| PID 1 wrong | Should be `systemd` or `init`; anything else is critical |
+| Kernel thread masquerade | Kernel threads appear in `[brackets]`; user proc in brackets = hiding |
+| Orphaned process | PPID points to non-existent PID |
+| Shell from web server | `bash`/`sh` child of `nginx`, `apache2`, `php-fpm` = webshell execution |
+| Unexpected interpreter | `python`, `perl`, `ruby` running as long-lived standalone process |
+| uid-0 sharing | `linux.check_creds` finds processes sharing root credentials = privesc |
+| Modified syscall table | `linux.check_syscall` shows non-kernel addresses = hook rootkit |
+| Hidden kernel module | In `linux.check_modules` but absent from `linux.lsmod` = LKM rootkit |
+| High privilege shell | Unexpected root shell process not descended from a login service |

@@ -35,7 +35,20 @@
       "Bash(hfind *)",
 
       "Bash(ewfmount *)",
+      "Bash(ewfinfo *)",
+      "Bash(ewfverify *)",
       "Bash(vshadowmount *)",
+      "Bash(kpartx *)",
+      "Bash(vgscan *)",
+      "Bash(pvscan *)",
+      "Bash(pvs *)",
+      "Bash(pvdisplay *)",
+      "Bash(vgchange *)",
+      "Bash(vgdisplay *)",
+      "Bash(lvs *)",
+      "Bash(lvdisplay *)",
+      "Bash(blkid *)",
+      "Bash(btrfs *)",
       "Bash(bdemount *)",
       "Bash(xmount *)",
       "Bash(imagemounter *)",
@@ -85,6 +98,22 @@
       "Bash(clamscan *)",
       "Bash(hayabusa *)",
 
+      "Bash(journalctl *)",
+      "Bash(ausearch *)",
+      "Bash(aureport *)",
+      "Bash(last *)",
+      "Bash(lastb *)",
+      "Bash(lastlog *)",
+      "Bash(rkhunter *)",
+      "Bash(chkrootkit *)",
+      "Bash(lsmod *)",
+      "Bash(modinfo *)",
+      "Bash(getfattr *)",
+      "Bash(systemctl *)",
+      "Bash(btf2json *)",
+      "Bash(dwarf2json *)",
+      "Bash(getcap *)",
+
       "Bash(md5sum *)",
       "Bash(sha1sum *)",
       "Bash(sha256sum *)",
@@ -131,12 +160,44 @@
     ]
   },
   "hooks": {
-    "Stop": [
+    "PreToolUse": [
+      {
+        "matcher": "Bash, Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/analysis-scripts/audit_hook.py pre"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash, Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/analysis-scripts/audit_hook.py post"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "mkdir -p ./analysis/ && echo \"$(date -u): $CONVERSATION_SUMMARY\" >> ./analysis/forensic_audit.log"
+            "command": "python3 ~/.claude/analysis-scripts/audit_hook.py session_open"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/analysis-scripts/audit_hook.py session_close"
           }
         ]
       }

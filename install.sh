@@ -99,6 +99,8 @@ SKILLS=(
     sleuthkit
     windows-artifacts
     yara-hunting
+    linux-artifacts
+    linux-persistence
 )
 
 info "Installing skills…"
@@ -119,12 +121,28 @@ echo
 
 info "Installing analysis scripts…"
 mkdir -p "$CLAUDE_DIR/analysis-scripts"
-src="$REPO_DIR/analysis-scripts/generate_pdf_report.py"
+src="$REPO_DIR/analysis-scripts/md2pdf.py"
 if [[ -f "$src" ]]; then
-    cp "$src" "$CLAUDE_DIR/analysis-scripts/generate_pdf_report.py"
-    ok "  generate_pdf_report.py → $CLAUDE_DIR/analysis-scripts/"
+    cp "$src" "$CLAUDE_DIR/analysis-scripts/md2pdf.py"
+    ok "  md2pdf.py → $CLAUDE_DIR/analysis-scripts/"
 else
-    warn "  analysis-scripts/generate_pdf_report.py not found, skipping."
+    warn "  analysis-scripts/md2pdf.py not found, skipping."
+fi
+
+src="$REPO_DIR/analysis-scripts/audit_hook.py"
+if [[ -f "$src" ]]; then
+    cp "$src" "$CLAUDE_DIR/analysis-scripts/audit_hook.py"
+    ok "  audit_hook.py → $CLAUDE_DIR/analysis-scripts/"
+else
+    warn "  analysis-scripts/audit_hook.py not found, skipping."
+fi
+
+src="$REPO_DIR/analysis-scripts/verify_audit_log.py"
+if [[ -f "$src" ]]; then
+    cp "$src" "$CLAUDE_DIR/analysis-scripts/verify_audit_log.py"
+    ok "  verify_audit_log.py → $CLAUDE_DIR/analysis-scripts/"
+else
+    warn "  analysis-scripts/verify_audit_log.py not found, skipping."
 fi
 echo
 
@@ -139,30 +157,84 @@ if [[ -f "$src" ]]; then
 else
     warn "  case-templates/CLAUDE.md not found, skipping."
 fi
+
+src="$REPO_DIR/case-templates/linux-CLAUDE.md"
+if [[ -f "$src" ]]; then
+    cp "$src" "$CLAUDE_DIR/case-templates/linux-CLAUDE.md"
+    ok "  case-templates/linux-CLAUDE.md → $CLAUDE_DIR/case-templates/linux-CLAUDE.md"
+else
+    warn "  case-templates/linux-CLAUDE.md not found, skipping."
+fi
 echo
 
-# ── optional: WeasyPrint ──────────────────────────────────────────────────────
+# ── btf2json + dwarf2json (Volatility 3 Linux ISF generators) ────────────────
+#
+# btf2json  — preferred; uses embedded BTF (kernels ≥5.2, no debug package needed)
+# dwarf2json — fallback for older kernels; needs the kernel debug package
+
+_install_github_binary() {
+    local name="$1" repo="$2" asset_pattern="$3"
+    local dest="/usr/local/bin/${name}"
+    if command -v "${name}" >/dev/null 2>&1; then
+        ok "${name} already installed: $(command -v "${name}")"
+        return 0
+    fi
+    info "Installing ${name} from github.com/${repo}…"
+    local url
+    url=$(curl -fsSL --max-time 15 \
+        "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
+        | grep browser_download_url \
+        | grep -i "${asset_pattern}" \
+        | head -1 \
+        | cut -d'"' -f4) || true
+    if [[ -z "${url}" ]]; then
+        warn "${name}: could not resolve download URL — install manually:"
+        warn "  https://github.com/${repo}/releases"
+        return 0
+    fi
+    local tmp
+    tmp=$(mktemp -t "${name}.XXXXXX")
+    if ! curl -fsSL --max-time 120 "${url}" -o "${tmp}"; then
+        warn "${name}: download failed — install manually:"
+        warn "  https://github.com/${repo}/releases"
+        rm -f "${tmp}"
+        return 0
+    fi
+    chmod +x "${tmp}"
+    if sudo mv "${tmp}" "${dest}" 2>/dev/null; then
+        ok "${name} → ${dest}"
+    else
+        warn "${name}: sudo mv to ${dest} failed — binary left at: ${tmp}"
+    fi
+}
+
+info "Installing Volatility 3 Linux ISF generators…"
+_install_github_binary btf2json   "vobst/btf2json"                  "linux.*x86_64\|x86_64.*linux"
+_install_github_binary dwarf2json "volatilityfoundation/dwarf2json" "linux.*amd64\|amd64.*linux"
+echo
+
+# ── optional: markdown + WeasyPrint (PDF report generation) ──────────────────
 
 if [[ -t 0 ]]; then
     # stdin is a terminal — we can prompt
-    read -rp "Install WeasyPrint PDF dependency now? (pip3 install weasyprint) [y/N] " yn
+    read -rp "Install PDF dependencies now? (pip3 install markdown weasyprint) [y/N] " yn
 else
     # piped install — skip interactive prompt, print manual instructions instead
     yn="n"
 fi
 
 if [[ "$yn" =~ ^[Yy]$ ]]; then
-    info "Installing WeasyPrint…"
-    if pip3 install weasyprint; then
-        ok "WeasyPrint installed."
+    info "Installing markdown and WeasyPrint…"
+    if pip3 install markdown weasyprint; then
+        ok "markdown and WeasyPrint installed."
     else
         warn "pip3 install failed. Try manually:"
-        warn "  pip3 install weasyprint"
+        warn "  pip3 install markdown weasyprint"
         warn "  sudo apt-get install -y python3-gi python3-gi-cairo gir1.2-gtk-3.0 libpango-1.0-0"
     fi
 else
-    info "Skipping WeasyPrint. Install it manually when needed:"
-    echo "    pip3 install weasyprint"
+    info "Skipping PDF dependencies. Install manually when needed:"
+    echo "    pip3 install markdown weasyprint"
     echo "    # if that fails:"
     echo "    sudo apt-get install -y python3-gi python3-gi-cairo gir1.2-gtk-3.0 libpango-1.0-0"
 fi
@@ -178,13 +250,19 @@ echo "  Start a new case:"
 echo
 echo "    export CASE=CLIENT-IR-2025-001"
 echo "    mkdir -p /cases/\${CASE}/{analysis,exports,reports}"
+echo
+echo "    # Windows case:"
 echo "    cp \${HOME}/.claude/case-templates/CLAUDE.md /cases/\${CASE}/CLAUDE.md"
-echo "    cp \${HOME}/.claude/analysis-scripts/generate_pdf_report.py \\"
+echo
+echo "    # Linux case:"
+echo "    cp \${HOME}/.claude/case-templates/linux-CLAUDE.md /cases/\${CASE}/CLAUDE.md"
+echo
+echo "    cp \${HOME}/.claude/analysis-scripts/md2pdf.py \\"
 echo "       /cases/\${CASE}/analysis/"
 echo "    nano /cases/\${CASE}/CLAUDE.md   # fill in case details"
 echo "    cd /cases/\${CASE} && claude"
 echo
-echo "  Customise the case template before use — it ships with SRL FOR508 demo data."
+echo "  Customise the case template before use — the Windows template ships with SRL FOR508 demo data."
 echo
 echo "  Do NOT copy ~/.claude/.credentials.json — it contains your API key."
 echo "──────────────────────────────────────────────────────────────────────────"

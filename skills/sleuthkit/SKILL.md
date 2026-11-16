@@ -1,9 +1,23 @@
+---
+name: sleuthkit
+description: "Disk image analysis and file carving with The Sleuth Kit and EWF tools (mmls, fls, icat, mactime, ewfmount), read-only mounting of E01 evidence. Use for filesystem navigation and file extraction."
+---
+
 # Skill: File System & Carving (The Sleuth Kit / EWF Tools)
 
 ## Overview
 Use this skill for disk image analysis, filesystem navigation, file extraction, and
 file carving on the SIFT workstation. Evidence images are commonly in E01 (Expert Witness
 Format). Always mount read-only to preserve evidence integrity.
+
+> **TSK filesystem support:** The Sleuth Kit tools (`fls`, `icat`, `fsstat`, `mactime`,
+> `ils`, `blkls`) support **ext2/3/4**, NTFS, FAT, exFAT, and HFS+ only.
+> They **cannot** read XFS, Btrfs, or LVM logical volumes.
+>
+> For Linux evidence on XFS, Btrfs, or LVM:
+> - `ewfmount`, `mmls`, `ewfinfo`, `ewfverify`, `bulk_extractor`, and file carving still work
+> - Mount the image and work from `/mnt/linux_mount/` using native Linux tools and Plaso
+> - See `@~/.claude/skills/linux-artifacts/SKILL.md` for mount procedures and artifact extraction
 
 ---
 
@@ -78,7 +92,7 @@ img_stat /mnt/ewf/ewf1
 
 ```bash
 sudo mmls /mnt/ewf/ewf1
-# Note the Start sector and sector size for the target partition (usually the largest NTFS)
+# Note the Start sector and sector size for the target partition
 ```
 
 Example output (512-byte sectors):
@@ -91,6 +105,17 @@ Example output (512-byte sectors):
 ```
 
 **GPT disks:** `mmls` handles GPT automatically — look for partition type GUIDs.
+
+**LVM detection:** If `mmls` shows a partition type of `Linux LVM` (MBR type `0x8e`)
+or GPT GUID `E6D6D379-F507-44C2-A23C-238F2A3DF928`, do not proceed to Step 5 below —
+see `@~/.claude/skills/linux-artifacts/SKILL.md` (Mount Procedures) instead. Mounting an LVM PV directly will fail.
+
+```bash
+# Identify filesystem type without mounting (works for non-LVM partitions)
+OFFSET=$(sudo mmls /mnt/ewf/ewf1 | awk '/Linux filesystem|Linux LVM/{print $3; exit}')
+sudo blkid -o value -s TYPE --offset $((OFFSET * 512)) /mnt/ewf/ewf1
+# Output will be: ext4, xfs, btrfs, LVM2_member, etc.
+```
 
 ### 5. Mount Filesystem (Read-Only)
 
@@ -106,21 +131,39 @@ ls /mnt/windows_mount/
 
 **If mount fails (filesystem dirty / hibernation):**
 ```bash
-# Add norecovery for NTFS (no journal replay — preserves evidence state)
+# norecovery prevents journal replay — works for NTFS, ext3/ext4, and XFS
 sudo mount -o ro,loop,norecovery,offset=${OFFSET} /mnt/ewf/ewf1 /mnt/windows_mount
+sudo mount -o ro,loop,nosuid,noexec,nodev,norecovery,offset=${OFFSET} /mnt/ewf/ewf1 /mnt/linux_mount
+
+# Btrfs: ro alone is sufficient (no separate journal replay)
 ```
+
+---
+
+### LVM / Btrfs (Linux evidence — cross-reference)
+
+TSK cannot read inside LVM; Btrfs requires subvolume selection after the initial mount.
+See `@~/.claude/skills/linux-artifacts/SKILL.md` (Mount Procedures section) for both.
 
 ### 6. Filesystem Metadata
 
 ```bash
 # Filesystem statistics (NTFS version, cluster size, MFT offset, volume ID)
+# ext2/3/4 and NTFS only — fails on XFS and Btrfs
 sudo fsstat /mnt/ewf/ewf1
 
 # With partition offset (if fsstat is run against the raw image directly)
 sudo fsstat -o 2048 /mnt/ewf/ewf1
+
+# For XFS / Btrfs: check filesystem type and basic stats from the mounted path
+df -Th /mnt/linux_mount
 ```
 
 ### 7. Filesystem Navigation with TSK
+
+> **ext2/3/4 only.** `fls`, `icat`, `ils`, `blkls`, `mactime` cannot read XFS or Btrfs.
+> For those filesystems, navigate from the mounted path using standard Linux tools
+> and generate the filesystem timeline with the `find`-based method in Step 11.
 
 ```bash
 # List all files recursively (includes deleted entries — marked with *)
@@ -227,28 +270,59 @@ sudo tsk_recover -d <dir_inode> /mnt/ewf/ewf1 ./exports/tsk_recover_subdir/
 
 ### 11. Generate Filesystem Timeline
 
+#### Method A — TSK (ext2/3/4 only)
+
 ```bash
-# Step 1: Create bodyfile
+# Step 1: Create bodyfile via fls
 sudo fls -r -m / /mnt/ewf/ewf1 > ./analysis/bodyfile.txt
 
-# Step 2: Convert to sorted timeline (UTC, default tab-separated)
-mactime -b ./analysis/bodyfile.txt -z UTC > ./exports/fs_timeline.txt
-
-# Step 2 (alt): CSV output (easier to open in Timeline Explorer)
+# Step 2: Convert to sorted timeline (UTC)
 mactime -b ./analysis/bodyfile.txt -z UTC -d > ./exports/fs_timeline.csv
 
-# Step 2 (alt): ISO 8601 timestamps (sortable, unambiguous)
+# Step 2 (alt): ISO 8601 timestamps
 mactime -b ./analysis/bodyfile.txt -z UTC -y > ./exports/fs_timeline_iso.txt
 
 # Step 3 (optional): Filter by date range
-mactime -b ./analysis/bodyfile.txt -z UTC -d 2023-01-01 2023-12-31 > ./exports/fs_timeline_filtered.txt
-
-# Step 4 (optional): Generate hourly/daily index for large timelines
-mactime -b ./analysis/bodyfile.txt -z UTC -i hour ./analysis/timeline_index.txt > ./exports/fs_timeline.txt
-
-# Step 5 (optional): Export as bodyfile for use with log2timeline
-# The bodyfile.txt IS the output — pass directly to log2timeline.py as a source
+mactime -b ./analysis/bodyfile.txt -z UTC -d 2023-01-01 2023-12-31 \
+  > ./exports/fs_timeline_filtered.txt
 ```
+
+#### Method B — find + mactime (XFS / Btrfs / any mounted filesystem)
+
+When the filesystem is XFS, Btrfs, or any other type TSK cannot navigate, generate
+the bodyfile from the **mounted path** using `find`. The output format is compatible
+with `mactime`.
+
+```bash
+# Step 1: Generate bodyfile from mounted path
+# Format: MD5|path|inode|mode|uid|gid|size|atime|mtime|ctime|crtime
+sudo find /mnt/linux_mount -xdev -printf \
+  "0|%p|%i|%M|%U|%G|%s|%A@|%T@|%C@|%W@\n" 2>/dev/null \
+  > ./analysis/bodyfile.txt
+
+# Step 2: Convert to timeline with mactime (same as Method A)
+mactime -b ./analysis/bodyfile.txt -z UTC -d > ./exports/fs_timeline.csv
+```
+
+`find -printf` field mapping:
+| Specifier | Description |
+|-----------|-------------|
+| `%p` | Full path |
+| `%i` | Inode number |
+| `%M` | Permission string (e.g., `-rwxr-xr-x`) |
+| `%U` / `%G` | Username / group name |
+| `%s` | File size in bytes |
+| `%A@` | Last access time (Unix epoch) |
+| `%T@` | Last modification time (Unix epoch) |
+| `%C@` | Last status change time (Unix epoch) |
+| `%W@` | Birth/creation time (Unix epoch); `0` if unsupported by filesystem |
+
+Note: `%W@` returns `0` on filesystems that do not store birth time (e.g., older ext3).
+On ext4, XFS, and Btrfs it is populated when the kernel and glibc support it.
+
+#### Method C — Plaso (all filesystems, recommended for Linux IR)
+
+See `@~/.claude/skills/plaso-timeline/SKILL.md` for the full Linux Plaso workflow.
 
 **mactime flags:**
 | Flag | Description |
@@ -316,6 +390,17 @@ sudo cp -r /mnt/windows_mount/Windows/System32/Tasks/ ./exports/tasks/
 sudo find /mnt/windows_mount/Users/ -name "PowerShell_transcript*.txt" \
   -exec cp --parents {} ./exports/pslogs/ \;
 ```
+
+### Linux Artifact Extraction
+
+See `@~/.claude/skills/linux-artifacts/SKILL.md` for the complete Linux artifact
+extraction workflow (accounts, logs, journal, shell histories, persistence, staging areas).
+
+**ext4 / Linux filesystem notes:**
+- TSK tools (`fls`, `icat`, `mactime`, etc.) support **ext2/3/4 only** for Linux filesystems
+- Root directory inode on ext4 is **inode 2** (not inode 5 as on NTFS)
+- `norecovery` prevents journal replay on NTFS, ext3/ext4, and XFS; Btrfs: `-o ro` only
+- For XFS, Btrfs, or LVM: see `@~/.claude/skills/linux-artifacts/SKILL.md` (Mount Procedures section)
 
 ---
 
@@ -402,7 +487,7 @@ sudo umount /mnt/ewf
 - Deleted files appear with a `*` prefix in `fls` output
 - Use `-o <sectors>` flag with all TSK tools when bypassing mount (more reliable than loopback)
 - `img_stat` before `mmls` catches 4K sector drives — wrong sector size = wrong byte offset
-- `norecovery` mount option prevents NTFS journal replay that could alter analysis
+- `norecovery` prevents journal replay on NTFS, ext3/ext4, and XFS — always use with `-o ro` for evidence mounts of these types
 - `icat` is preferred over `cp` for extracting files — bypasses OS file locking and VSS
 - The bodyfile from `fls` can be fed directly to `log2timeline.py` as an input source
 - VSS (Volume Shadow Copies) can be mounted: use `mmls` on VSS metadata and `icat` with offsets

@@ -1,3 +1,8 @@
+---
+name: plaso-timeline
+description: "Timeline generation with Plaso (log2timeline, psort, pinfo, image_export) for supertimelines from disk images and logs. Use when building or filtering a timeline."
+---
+
 # Skill: Timeline Generation (Plaso / log2timeline)
 
 > **Installation:** Plaso 20240308 installed from the GIFT PPA (`ppa:gift/stable`).
@@ -237,7 +242,7 @@ image_export.py \
 | `--storage-file <file>` | Output .plaso storage file path |
 | `--parsers <set>` | Parser preset or comma-separated list |
 | `--hashers md5,sha256` | Hash all processed files |
-| `--timezone UTC` | Always use UTC |
+| `--timezone <tz>` | Timezone for log sources that lack timezone info (e.g. syslog); use host's local TZ for Linux, UTC for Windows |
 | `--vss-stores all` | Process all Volume Shadow Copies |
 | `--vss-stores 1,2` | Process specific VSS store numbers |
 | `--single-process` | Debug mode — slower, better error messages |
@@ -251,6 +256,107 @@ image_export.py \
 | `-w <file>` | Write output to file |
 | `--slice <datetime>` | Events within 5 min of this timestamp (quick pivot) |
 | `-z UTC` | Force UTC output timezone |
+
+---
+
+## Linux Timeline Workflow
+
+> **Timezone note:** syslog, auth.log, messages, and cron logs use the host's **local
+> time** — set `--timezone` to the host's configured timezone (from `/etc/timezone` or
+> the `/etc/localtime` symlink target), not UTC. Plaso uses this to normalise ambiguous
+> timestamps to UTC internally. `systemd_journal` and `mactime` bodyfiles are
+> epoch/UTC-based and always use `--timezone UTC`.
+
+### Full Linux Image Ingest
+
+```bash
+# HOST_TZ: read from /mnt/linux_mount/etc/timezone or ls -la /mnt/linux_mount/etc/localtime
+HOST_TZ=$(cat /mnt/linux_mount/etc/timezone 2>/dev/null || echo "UTC")
+
+log2timeline.py \
+  --storage-file ./analysis/<CASE_ID>_linux.plaso \
+  --parsers linux \
+  --hashers md5 \
+  --timezone "${HOST_TZ}" \
+  /mnt/linux_mount/
+```
+
+**What the `linux` parser preset covers:**
+| Parser | Artifact |
+|--------|---------|
+| `syslog` | `/var/log/syslog`, `/var/log/messages` |
+| `selinux` | SELinux audit log |
+| `bash_history` | `.bash_history` (all users) |
+| `dpkg` | Debian/Ubuntu package install/remove log |
+| `apt_history` | APT transaction history |
+| `utmp` | `/var/log/wtmp`, `/var/log/btmp`, `/var/run/utmp` (login events) |
+| `cron` | Cron job execution log |
+| `xchatlog` | XChat IRC logs |
+| `mactime` | bodyfile from `fls` (filesystem MAC times) |
+
+> The `linux` parser does **not** include the systemd journal — use the
+> `systemd_journal` parser separately (see below).
+
+### Targeted Linux Ingest Options
+
+```bash
+# Parse only the log directory (faster than full image)
+log2timeline.py \
+  --storage-file ./analysis/<CASE_ID>_logs.plaso \
+  --parsers linux \
+  --timezone "${HOST_TZ}" \
+  /mnt/linux_mount/var/log/
+
+# Systemd journal (epoch-based — always UTC regardless of host timezone)
+log2timeline.py \
+  --storage-file ./analysis/<CASE_ID>_journal.plaso \
+  --parsers systemd_journal \
+  --timezone UTC \
+  ./exports/journal/
+
+# Filesystem MAC times (epoch-based — always UTC)
+log2timeline.py \
+  --storage-file ./analysis/<CASE_ID>_fls.plaso \
+  --parsers mactime \
+  --timezone UTC \
+  ./analysis/bodyfile.txt
+
+# Merge log + journal + filesystem into one timeline
+psort.py -o l2tcsv \
+  -w ./exports/<CASE_ID>_linux_merged.csv \
+  ./analysis/<CASE_ID>_linux.plaso \
+  ./analysis/<CASE_ID>_journal.plaso \
+  ./analysis/<CASE_ID>_fls.plaso
+```
+
+### image_export.py — Linux Artifact Extraction
+
+Extract specific Linux artifact paths from a disk image without mounting it:
+
+```bash
+# Export Linux logs and config files via filter
+image_export.py \
+  --write ./exports/files/ \
+  --filter /path/to/linux_filter.txt \
+  /mnt/ewf/ewf1
+
+# Example linux_filter.txt contents:
+#   /etc/passwd
+#   /etc/shadow
+#   /etc/crontab
+#   /etc/cron.d/
+#   /var/log/
+#   /home/*/.bash_history
+#   /root/.bash_history
+#   /etc/systemd/system/
+#   /var/spool/cron/
+
+# Export by extension
+image_export.py \
+  --write ./exports/files/ \
+  --extension "log,conf" \
+  /mnt/ewf/ewf1
+```
 
 ---
 
